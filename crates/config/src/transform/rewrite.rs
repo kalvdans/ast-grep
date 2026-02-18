@@ -50,7 +50,6 @@ impl Rewrite<MetaVariable> {
       return None;
     }
     let rewriters = ctx.rewriters;
-    let start = nodes[0].range().start;
     let bytes = ctx.env.get_var_bytes(var)?;
     let rules: Vec<_> = self
       .rewriters
@@ -62,11 +61,12 @@ impl Rewrite<MetaVariable> {
       let mut ret = vec![];
       let mut edits = edits.into_iter();
       if let Some(first) = edits.next() {
-        let mut pos = first.position - start + first.deleted_length;
+        // Edits are now base-relative (already adjusted in replace_one)
+        let mut pos = first.position + first.deleted_length;
         ret.extend(first.inserted_text);
         let joiner = D::Source::decode_str(joiner);
         for edit in edits {
-          let p = edit.position - start;
+          let p = edit.position;
           // skip overlapping edits
           if pos > p {
             continue;
@@ -80,7 +80,7 @@ impl Rewrite<MetaVariable> {
         ret
       }
     } else {
-      make_edit::<D>(bytes, edits, start)
+      make_edit::<D>(bytes, edits)
     };
     Some(D::Source::encode_bytes(&rewritten).to_string())
   }
@@ -92,9 +92,10 @@ fn find_and_make_edits<'n, D: Doc>(
   rules: &[&RuleCore],
   ctx: &Ctx<'_, 'n, D>,
 ) -> Vec<Edit<D::Source>> {
+  let base_offset = nodes.first().map(|n| n.range().start).unwrap_or(0);
   nodes
     .into_iter()
-    .flat_map(|n| replace_one(n, rules, ctx))
+    .flat_map(|n| replace_one(n, rules, ctx, base_offset))
     .collect()
 }
 
@@ -102,6 +103,7 @@ fn replace_one<'n, D: Doc>(
   node: Node<'n, D>,
   rules: &[&RuleCore],
   ctx: &Ctx<'_, 'n, D>,
+  base_offset: usize,
 ) -> Vec<Edit<D::Source>> {
   let mut edits = vec![];
   for child in node.dfs() {
@@ -115,7 +117,14 @@ fn replace_one<'n, D: Doc>(
       // in future, we can use the explict `expose` to control env inheritance
       if let Some(n) = rule.do_match(child.clone(), &mut env, Some(ctx.enclosing_env)) {
         let nm = NodeMatch::new(n, env.into_owned());
-        edits.push(nm.make_edit(rule, rule.fixer.first().expect("rewriter must have fix")));
+        let mut edit = nm.make_edit(rule, rule.fixer.first().expect("rewriter must have fix"));
+
+        // Convert document-absolute position to base-relative position.
+        // Edits from NodeMatch are document-absolute but need to be relative
+        // to the start of the variable bytes (base_offset).
+        edit.position -= base_offset;
+
+        edits.push(edit);
         // stop at first fix, skip duplicate fix
         break;
       }
@@ -127,12 +136,11 @@ fn replace_one<'n, D: Doc>(
 fn make_edit<D: Doc>(
   old_content: &Bytes<D>,
   edits: Vec<Edit<D::Source>>,
-  offset: usize,
 ) -> Vec<<<D as Doc>::Source as Content>::Underlying> {
   let mut new_content = vec![];
   let mut start = 0;
   for edit in edits {
-    let pos = edit.position - offset;
+    let pos = edit.position;  // Edits are now parent-relative, no offset subtraction needed
     // skip overlapping edits
     if start > pos {
       continue;
